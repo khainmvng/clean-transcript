@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Transcript Cleaner — UX Research</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+    .scrollbar-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+  </style>
+</head>
+<body class="bg-slate-50">
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+const { useState, useRef, useMemo } = React;
+
+/* =========================================================================
+   1. VTT PARSE ENGINE (pure JS)
+   ========================================================================= */
+function toSeconds(ts) {
+  const parts = ts.trim().split(":").map(parseFloat);
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+function fmtMMSS(sec) {
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+function stripTags(s) {
+  return s.replace(/<[^>]*>/g, "").trim();
+}
+
+function parseVTT(rawText) {
+  const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const blocks = normalized.split(/\n\s*\n/);
+  const raw = [];
+
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) continue;
+
+    let tsLine = null;
+    const contentLines = [];
+    for (const line of lines) {
+      if (/^WEBVTT/i.test(line)) continue;
+      if (/^NOTE/i.test(line)) continue;
+      if (/^\d+$/.test(line)) continue;            // sequence number
+      if (line.includes("-->")) { tsLine = line; continue; }
+      contentLines.push(line);
+    }
+    if (!contentLines.length) continue;
+
+    const startRaw = tsLine ? tsLine.split("-->")[0].trim() : "0";
+    const startSec = toSeconds(startRaw);
+
+    let content = contentLines.join(" ");
+    let speaker = "Unknown";
+
+    const vMatch = content.match(/<v\s+([^>]+)>/i);
+    if (vMatch) {
+      speaker = vMatch[1].trim();
+      content = stripTags(content);
+    } else if (/^[^:]{1,40}:\s/.test(content)) {
+      const idx = content.indexOf(": ");
+      speaker = content.slice(0, idx).trim();
+      content = content.slice(idx + 2).trim();
+    } else {
+      content = stripTags(content);
+    }
+    content = stripTags(content);
+    if (!content) continue;
+
+    raw.push({ speaker, startSec, start: fmtMMSS(startSec), text: content });
+  }
+
+  // Bước 4 — merge cue liên tiếp cùng speaker, gap < 2.0s
+  const merged = [];
+  for (const seg of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.speaker === seg.speaker && seg.startSec - prev.startSec < 2.0) {
+      prev.text = (prev.text + " " + seg.text).trim();
+    } else {
+      merged.push({ ...seg });
+    }
+  }
+
+  // Bước 5 — fallback speaker labels
+  const unknownMap = {};
+  let nextLabel = 0;
+  for (const seg of merged) {
+    if (seg.speaker === "Unknown") {
+      if (!(seg.speaker in unknownMap)) {} // no-op
+    }
+  }
+  for (const seg of merged) {
+    if (seg.speaker === "Unknown") {
+      seg.speaker = `Speaker ${String.fromCharCode(65 + nextLabel)}`;
+      nextLabel++;
+    }
+  }
+  return merged;
+}
+
+function segmentsToText(segments) {
+  return segments
+    .map((s) => `[${s.speaker} - ${s.start}]\n${s.text}`)
+    .join("\n\n");
+}
+
+/* =========================================================================
+   2. RULE COMPILER
+   ========================================================================= */
+const HARD_INSTRUCTION = `Bạn là chuyên gia làm sạch transcript phỏng vấn UX research tiếng Việt.
+
+Nguyên tắc bất biến:
+- Precision > Recall: thà bỏ sót lỗi còn hơn sửa sai từ đúng
+- Giữ nguyên giọng nói tự nhiên, không chuẩn hóa về văn phong formal
+- Không thêm thông tin, không diễn giải, không tóm tắt
+- Giữ nguyên cấu trúc [Speaker - Timestamp] của từng turn
+- Chỉ trả về transcript đã làm sạch, không có giải thích hay chú thích`;
+
+const STAGE_SNIPPETS = {
+  0: `STAGE 0 - PRE-PROCESSING:
+- Chuẩn hóa encoding UTF-8, collapse multiple spaces, trim mỗi dòng
+- Detect giọng miền Nam: nếu có ≥3 từ trong [hổng, hem, hông, dzậy, tui, ổng, bả, dìa, dzô, nhen, nghen, mắc(đắt)] → bật regional ruleset cho Stage 2 và 5
+- Detect topic context theo sliding window 10 câu: [thanh toán/giao dịch | mua sắm online | trải nghiệm app | gia đình/cá nhân | giá cả/tiền]`,
+  1: `STAGE 1 - TOKEN LOCKING:
+- Tuyệt đối không sửa: số điện thoại (10 số bắt đầu 0), mã giao dịch (≥8 ký tự liên tiếp), OTP (4-6 số sau "mã/OTP/xác nhận"), năm lịch (1900-2099)
+- Tuyệt đối không sửa: speaker labels, timestamps, tags [INAUDIBLE], [CROSSTALK]
+- Ma trận quyết định: với bất kỳ token nghi ngờ nào, hỏi: có trong vùng locked không? → Có: bỏ qua hoàn toàn`,
+  2: `STAGE 2 - LỖI ASR NẶNG:
+Brand/App lexicon — replace theo thứ tự ưu tiên:
+  1. Zalopay, ZaloPay, zalo pay → Zalopay
+  2. Ví điện tử: MoMo → MoMo, VNPay → VNPay, vờ en bây/vi en pay → VNPay
+  3. App: Shopee/shoppy/sô pi → Shopee, Grab/grap/gréb → Grab, Traveloka/tra va lô ca → Traveloka
+  4. Ngân hàng: Vietcombank/việt cơm băng → Vietcombank
+Code-switching (auto-fix): vau chờ → voucher, cát bắt → cashback, căm pen → campaign, lai xờ trim → livestream, ắp đết → update, tốp áp → top-up, rì phăn → refund, ô đờ → order, phờ ri síp → freeship
+Code-switching (cần context ±5 token): seo+[giảm/giá/mua/đợt] → sale; linh+[gửi/bấm/click/mở] → link
+Giọng miền Nam tầng 1 (nếu IS_SOUTHERN): dìa/dzề/dia/dề → về; dô/dzô/giô → vào; dới/dzới → với; dzậy/dậy/giậy → vậy; mộk → một; tốk → tốt`,
+  3: `STAGE 3 - SỐ & ĐƠN VỊ:
+Phân biệt "năm" vs số 5:
+  - "5 + năm lịch [1900-2099]" → "năm + số"
+  - Cụm cố định: 5 ngoái/nay/sau/trước/học → năm ngoái/nay/sau/trước/học
+  - "sinh viên/học sinh/năm học + 5 + [1-6]" → thay 5 bằng "năm" (ngoại lệ: "lớp 5" giữ nguyên)
+  - "[một/hai/ba/vài/mấy/nhiều/cả/hơn/khoảng] + 5" (không có đơn vị tiền sau) → "năm"
+Đơn vị tiền (chỉ khi context tiền tệ rõ):
+  - "1 5 triệu" / "1,5 triệu" → "một triệu rưỡi"
+  - rưởi/rưới/rưỡy/ruoi → rưỡi
+  - [số] + ka/kê/ke/cê/ca → [số]k
+  - Nếu IS_SOUTHERN + context tiền: một cũ/cú/cụ → một củ (1tr); một chay/trái → một chai (1tr); một lịt/lịch → một lít (100k)`,
+  4: `STAGE 4 - FILLER & CẢM THÁN:
+Xóa hoàn toàn khi đứng độc lập đầu/giữa câu, không mang nghĩa: Ờ, Ừ, Ừm, Ý, Í, Thì là, Tức là, Kiểu như là, Kiểu là, Thì
+Xóa khi lặp ≥3 lần liên tiếp: "ạ ạ ạ" → "ạ"
+Giữ lại: "ạ" cuối câu đơn lẻ; utterance filler của interviewer → tag [BACKCHANNEL]
+Sửa cảm thán detect sai: hoa(cuối câu)→ha; ác/ách/ắc(cuối câu)→á; nhà/nia/na(cuối)→nha; thối/thui(cuối)→thôi; chữ(cuối khẳng định)→chứ
+Self-correction: "[X]... tức là [Y]" / "không không ý tôi là [Y]" → xóa phần trước, giữ từ Y; từ lặp ≥3 lần liên tiếp → giữ 1`,
+  5: `STAGE 5 - GIỌNG MIỀN NAM (chỉ áp dụng nếu IS_SOUTHERN):
+Giữ nguyên, KHÔNG chuẩn hóa: tui, ổng, bả, chỉ, ảnh, tụi, hổng, hem, hông, mắc(đắt), kêu(gọi), biểu(bảo), coi(xem), mần(làm), nhen, nghen, nè
+Context-based fix (chỉ khi đủ confident, cả 2 điều kiện phải thỏa):
+  - bão+[lớn/mạnh/đến] → thời tiết; bảo+[ai/rằng] → nói
+  - nghĩ+[rằng/là/thấy] → suy nghĩ; nghỉ+[ngơi/làm/việc] → nghỉ ngơi
+  - sạch+[sẽ/bóng] → tính từ; sạc+[pin/điện] → kỹ thuật
+Nếu không đủ confident → giữ nguyên ASR output, không sửa`,
+  6: `STAGE 6 - CÂU & DẤU CÂU:
+Thêm dấu chấm khi kết thúc bằng: rồi, xong, xong rồi, xong xuôi, vậy đó, như vậy, kiểu vậy, ạ (sau ý hoàn chỉnh)
+Thêm dấu hỏi khi kết thúc bằng: không?, chưa?, hả?, ha?, phải không?, đúng không?
+Thêm dấu phẩy trước: thì, mà, nhưng mà, với lại, nên là, cho nên
+"Rồi" đầu mệnh đề mới → tách câu; "Rồi" cuối câu → thêm dấu chấm
+Viết hoa chữ đầu câu sau khi xác định ranh giới
+Nguyên tắc: nếu không đủ confident → KHÔNG thêm dấu câu (không dấu còn hơn dấu sai)`,
+  7: `STAGE 7 - TÊN NGƯỜI:
+Trigger high-confidence: "tôi/mình/em là [X]", "tên tôi/em là [X]", "anh/chị/em [X] ơi"
+Trigger medium (cần whitelist confirm): "anh/chị/em [X]" (không có "ơi"), "gặp/nhờ/hỏi [X]"
+Whitelist họ: Nguyễn, Trần, Lê, Phạm, Huỳnh, Hoàng, Phan, Vũ, Võ, Đặng, Bùi, Đỗ, Hồ, Ngô, Dương, Lý
+Whitelist tên đơn: Minh, Anh, Hương, Lan, Hà, Linh, Trang, Thảo, Mai, Nga, Hoa, Yến, Châu, Vy, Nhi, Thy, Uyên, Tuấn, Hùng, Đức, Nam, Khoa, Dũng, Phong, Long, Tú, Quân, Hải, Trung, Bình, Khang, Kiên
+Tên đơn dễ nhầm: Anh(≠anh đại từ), Hoa(≠hoa danh từ), Nam(≠miền Nam), Bình(≠bình thường) — chỉ capitalize sau trigger rõ ràng
+Session registry: sau khi detect tên X → auto-capitalize tất cả lần xuất hiện tiếp theo
+Không match whitelist → tag [POSSIBLE_NAME: X]`,
+  8: `STAGE 8 - CONTEXT SUBSTITUTION:
+Topic "gia đình/cá nhân": quay → quê (khi context "về nhà/về quê"); bigram check: "về quay" bất thường → sửa; "đi quay phim" tự nhiên → giữ
+Topic "thanh toán": các từ nhầm đã xử lý ở Stage 2 (balance, crash...)
+Chỉ sửa khi bigram kết quả tự nhiên hơn rõ ràng. Nếu cả hai đều tự nhiên → giữ nguyên ASR`,
+};
+
+const FINAL_QA = `STAGE 9 - FINAL QA & TAGGING:
+Đảm bảo các tags chuẩn: [INAUDIBLE], [CS_TERM], [CROSSTALK], [INCOMPLETE], [BACKCHANNEL], [POSSIBLE_NAME: X], [POSSIBLE: X]
+Tổng hợp tất cả vị trí được flag thành block "--- REVIEW QUEUE ---" ở cuối output`;
+
+function compileSystemPrompt(activeStages, customRules) {
+  let prompt = HARD_INSTRUCTION + "\n\n";
+  const sorted = [...activeStages].sort((a, b) => a - b);
+  for (const idx of sorted) {
+    if (STAGE_SNIPPETS[idx]) prompt += STAGE_SNIPPETS[idx] + "\n\n";
+  }
+  prompt += FINAL_QA + "\n\n";
+  if (customRules.trim()) {
+    prompt += `--- Custom Rules (ưu tiên cao nhất) ---\n${customRules.trim()}\n`;
+  }
+  return prompt.trim();
+}
+
+/* =========================================================================
+   3. LLM CALL + CHUNKING
+   ========================================================================= */
+async function callLLM(parsedText, systemPrompt, apiKey, model) {
+  const body = JSON.stringify({
+    model,
+    max_tokens: 4000,
+    // Tắt thinking mode của Qwen — bật sẽ chậm hàng chục giây → gateway 504
+    chat_template_kwargs: { enable_thinking: false },
+    messages: [
+      { role: "system", content: systemPrompt },
+      {
+        role: "user",
+        content: `Đây là transcript thô đã parse từ VTT:\n\n---\n${parsedText}\n---\n\nÁp dụng các rule trên và trả về transcript đã làm sạch. Chỉ trả về transcript, không giải thích.`,
+      },
+    ],
+  });
+
+  let lastErr;
+  // Retry tối đa 3 lần cho lỗi tạm thời (5xx / network)
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const err = await response.json();
+          detail = err?.error?.message || err?.message || JSON.stringify(err);
+        } catch (e) {
+          detail = await response.text();
+        }
+        if ((response.status >= 500 || response.status === 429) && attempt < 3) {
+          lastErr = new Error(`API ${response.status}: ${detail}`);
+          await new Promise((r) => setTimeout(r, 2000 * attempt));
+          continue;
+        }
+        throw new Error(`API ${response.status}: ${detail}`);
+      }
+      const data = await response.json();
+      return data.choices?.map((c) => c.message?.content || "").join("") || "";
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1500 * attempt));
+        continue;
+      }
+      throw lastErr;
+    }
+  }
+  throw lastErr;
+}
+
+function chunkByTurns(text, maxTokens = 3000) {
+  const turns = text.split(/\n\s*\n/);
+  const chunks = [];
+  let cur = [];
+  let curTokens = 0;
+  for (const turn of turns) {
+    const t = Math.ceil(turn.length / 4);
+    if (curTokens + t > maxTokens && cur.length) {
+      chunks.push(cur.join("\n\n"));
+      cur = [];
+      curTokens = 0;
+    }
+    cur.push(turn);
+    curTokens += t;
+  }
+  if (cur.length) chunks.push(cur.join("\n\n"));
+  return chunks;
+}
+
+/* =========================================================================
+   4. DOWNLOAD
+   ========================================================================= */
+function tsStamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function downloadMarkdown(content, filename) {
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || `transcript_cleaned_${tsStamp()}.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+/* =========================================================================
+   5. OUTPUT RENDERER (highlights)
+   ========================================================================= */
+function renderOutput(text) {
+  const qIdx = text.indexOf("--- REVIEW QUEUE ---");
+  const main = qIdx >= 0 ? text.slice(0, qIdx) : text;
+  const queue = qIdx >= 0 ? text.slice(qIdx) : "";
+
+  const renderLine = (line, k) => {
+    // Speaker header **[Name - 00:00]**  or  [Name - 00:00]
+    const speakerMatch = line.match(/^\*{0,2}\[([^\]]+)\]\*{0,2}:?\s*$/);
+    if (speakerMatch && /\d/.test(speakerMatch[1])) {
+      return <div key={k} className="font-semibold text-indigo-700 mt-3">[{speakerMatch[1]}]</div>;
+    }
+    // inline tags
+    const parts = [];
+    let last = 0;
+    const regex = /\[(INAUDIBLE|BACKCHANNEL|CROSSTALK|INCOMPLETE|CS_TERM|POSSIBLE_NAME:[^\]]*|POSSIBLE:[^\]]*)\]/g;
+    let m;
+    while ((m = regex.exec(line)) !== null) {
+      if (m.index > last) parts.push(line.slice(last, m.index));
+      const tag = m[1];
+      let cls = "bg-slate-200 text-slate-600";
+      if (tag === "INAUDIBLE") cls = "bg-red-100 text-red-700";
+      else if (tag === "BACKCHANNEL") cls = "bg-slate-200 text-slate-500 italic";
+      else if (tag.startsWith("POSSIBLE_NAME")) cls = "bg-yellow-100 text-yellow-800";
+      else if (tag.startsWith("POSSIBLE")) cls = "bg-orange-100 text-orange-700";
+      else if (tag === "CROSSTALK") cls = "bg-purple-100 text-purple-700";
+      parts.push(
+        <span key={`${k}-${m.index}`} className={`px-1 rounded text-xs font-medium ${cls}`}>[{tag}]</span>
+      );
+      last = m.index + m[0].length;
+    }
+    if (last < line.length) parts.push(line.slice(last));
+    return <div key={k} className="text-slate-700 leading-relaxed">{parts.length ? parts : line || " "}</div>;
+  };
+
+  return (
+    <div>
+      <div>{main.split("\n").map(renderLine)}</div>
+      {queue && (
+        <div className="mt-4 border border-yellow-300 bg-yellow-50 rounded-lg p-3">
+          <div className="flex items-center gap-2 text-yellow-800 font-semibold text-sm mb-2">
+            <span>⚠️</span> Review Queue
+          </div>
+          <pre className="text-xs text-yellow-900 whitespace-pre-wrap font-mono">{queue.replace("--- REVIEW QUEUE ---", "").trim()}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* =========================================================================
+   UI COMPONENTS
+   ========================================================================= */
+function Toggle({ on, onChange }) {
+  return (
+    <button
+      onClick={onChange}
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${on ? "bg-indigo-600" : "bg-slate-300"}`}
+    >
+      <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${on ? "translate-x-4" : "translate-x-0.5"}`} />
+    </button>
+  );
+}
+
+const STAGES = [
+  { i: 0, label: "Pre-processing", tip: "Normalize encoding, detect giọng miền Nam, detect topic context" },
+  { i: 1, label: "Token Locking", tip: "Khóa số điện thoại, mã GD, timestamp — tuyệt đối không sửa" },
+  { i: 2, label: "Lỗi ASR nặng", tip: "Sửa tên brand/app, code-switching Anh-Việt, giọng miền Nam tầng 1" },
+  { i: 3, label: "Số & Đơn vị", tip: 'Phân biệt "năm" vs số 5, chuẩn hóa đơn vị tiền tệ' },
+  { i: 4, label: "Filler & Cảm thán", tip: "Xóa filler words, sửa cảm thán detect sai, self-correction" },
+  { i: 5, label: "Giọng miền Nam", tip: "Context-based fix cặp từ ambiguous, giữ từ địa phương đúng" },
+  { i: 6, label: "Câu & Dấu câu", tip: "Detect ranh giới câu, thêm dấu câu phù hợp" },
+  { i: 7, label: "Tên người", tip: "Whitelist tên Việt, capitalize đúng chỗ, session name registry" },
+  { i: 8, label: "Context Substitution", tip: "Thay từ nhầm theo topic context (quay→quê, etc.)" },
+];
+
+function Toast({ msg, onClose }) {
+  if (!msg) return null;
+  return (
+    <div className="fixed top-4 right-4 z-50 bg-red-600 text-white px-4 py-3 rounded-lg shadow-lg flex items-center gap-3 max-w-sm">
+      <span className="text-sm">{msg}</span>
+      <button onClick={onClose} className="text-white/80 hover:text-white">✕</button>
+    </div>
+  );
+}
+
+function App() {
+  const [vttRaw, setVttRaw] = useState("");
+  const [vttPreview, setVttPreview] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [parsedSegments, setParsedSegments] = useState([]);
+  const [activeStages, setActiveStages] = useState([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+  const [customRules, setCustomRules] = useState("");
+  const [output, setOutput] = useState("");
+  const [status, setStatus] = useState("idle");
+  const [progress, setProgress] = useState({ current: 0, total: 0 });
+  const [errorMsg, setErrorMsg] = useState("");
+  const [toast, setToast] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const fileRef = useRef(null);
+
+  const apiKey = "proxy"; // auth handled server-side bởi server.py
+  const model = "qwen/qwen3.6-27b";
+  const canRun = (activeStages.length > 0 || customRules.trim()) && parsedSegments.length > 0 && status !== "processing";
+
+  function loadFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const text = String(e.target.result || "");
+      if (!/WEBVTT/i.test(text.slice(0, 200))) {
+        setToast("File không đúng định dạng WEBVTT");
+        return;
+      }
+      const segs = parseVTT(text);
+      if (!segs.length) {
+        setToast("Không tìm thấy nội dung transcript");
+        return;
+      }
+      setVttRaw(text);
+      setFileName(file.name);
+      setVttPreview(text.split("\n").slice(0, 5).join("\n"));
+      setParsedSegments(segs);
+      setOutput("");
+      setStatus("idle");
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  function reset() {
+    setVttRaw(""); setVttPreview(""); setFileName(""); setParsedSegments([]);
+    setOutput(""); setStatus("idle"); setErrorMsg(""); setProgress({ current: 0, total: 0 });
+    if (fileRef.current) fileRef.current.value = "";
+  }
+
+  async function run() {
+    setStatus("processing");
+    setErrorMsg("");
+    setOutput("");
+    const systemPrompt = compileSystemPrompt(activeStages, customRules);
+    const fullText = segmentsToText(parsedSegments);
+    const estTokens = Math.ceil(fullText.length / 4);
+
+    try {
+      if (estTokens <= 5000) {
+        setProgress({ current: 1, total: 1 });
+        const res = await callLLM(fullText, systemPrompt, apiKey, model);
+        setOutput(res);
+      } else {
+        const chunks = chunkByTurns(fullText, 3000);
+        setProgress({ current: 0, total: chunks.length });
+        let acc = "";
+        for (let i = 0; i < chunks.length; i++) {
+          setProgress({ current: i + 1, total: chunks.length });
+          if (i > 0) await new Promise((r) => setTimeout(r, 700)); // giãn nhịp giữa chunk
+          try {
+            const res = await callLLM(chunks[i], systemPrompt, apiKey, model);
+            acc += (acc ? "\n\n" : "") + res;
+            setOutput(acc);
+          } catch (err) {
+            setOutput(acc);
+            throw new Error(`Xử lý bị gián đoạn tại phần ${i + 1}/${chunks.length}: ${err.message}`);
+          }
+        }
+      }
+      setStatus("done");
+    } catch (err) {
+      setErrorMsg(err.message || "Lỗi kết nối. Vui lòng thử lại.");
+      setStatus("error");
+    }
+  }
+
+  function copyOutput() {
+    navigator.clipboard.writeText(output).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  }
+
+  const statusBadge = {
+    idle: null,
+    processing: <span className="text-xs px-2 py-1 rounded-full bg-blue-100 text-blue-700">Đang xử lý{progress.total > 1 ? ` ${progress.current}/${progress.total}` : ""}...</span>,
+    done: <span className="text-xs px-2 py-1 rounded-full bg-green-100 text-green-700">Hoàn tất</span>,
+    error: <span className="text-xs px-2 py-1 rounded-full bg-red-100 text-red-700">Lỗi</span>,
+  }[status];
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 py-8">
+      <Toast msg={toast} onClose={() => setToast("")} />
+
+      <header className="mb-6">
+        <h1 className="text-2xl font-bold text-slate-800">🧹 Transcript Cleaner</h1>
+        <p className="text-slate-500 text-sm mt-1">Làm sạch transcript phỏng vấn UX research từ file .vtt (Microsoft Teams)</p>
+        <p className="text-xs text-slate-400 mt-1">Model: <span className="font-mono">{model}</span> · GreenNode AI Platform (qua proxy local)</p>
+      </header>
+
+      {/* ZONE A */}
+      <section className="mb-6">
+        <h2 className="text-sm font-semibold text-slate-600 mb-2">A · Tải VTT lên</h2>
+        {!vttRaw ? (
+          <div
+            onClick={() => fileRef.current?.click()}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => { e.preventDefault(); setDragOver(false); loadFile(e.dataTransfer.files[0]); }}
+            className={`cursor-pointer border-2 border-dashed rounded-xl p-10 text-center transition ${dragOver ? "border-indigo-500 bg-indigo-50" : "border-slate-300 bg-white hover:border-indigo-400"}`}
+          >
+            <div className="text-3xl mb-2">📄</div>
+            <p className="text-slate-600 text-sm">Kéo thả file <span className="font-mono">.vtt</span> vào đây, hoặc bấm để chọn</p>
+            <input ref={fileRef} type="file" accept=".vtt,text/vtt" className="hidden" onChange={(e) => loadFile(e.target.files[0])} />
+          </div>
+        ) : (
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-sm font-medium text-slate-700">📎 {fileName} · {parsedSegments.length} turns</span>
+              <button onClick={reset} className="text-xs text-red-600 hover:underline">Xoá</button>
+            </div>
+            <pre className="text-xs bg-slate-50 rounded p-3 overflow-auto scrollbar-thin text-slate-600 max-h-32 whitespace-pre-wrap">{vttPreview}</pre>
+          </div>
+        )}
+      </section>
+
+      {/* ZONE B */}
+      <section className="mb-6">
+        <h2 className="text-sm font-semibold text-slate-600 mb-2">B · Rule Engine</h2>
+        <div className="grid md:grid-cols-2 gap-4">
+          {/* left: default rules */}
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <div className="flex items-center justify-between mb-3">
+              <span className="text-sm font-medium text-slate-700">Default Rules</span>
+              <div className="text-xs space-x-3">
+                <button onClick={() => setActiveStages(STAGES.map((s) => s.i))} className="text-indigo-600 hover:underline">Bật tất cả</button>
+                <button onClick={() => setActiveStages([])} className="text-slate-500 hover:underline">Tắt tất cả</button>
+              </div>
+            </div>
+            <div className="space-y-2">
+              {STAGES.map((s) => {
+                const on = activeStages.includes(s.i);
+                return (
+                  <div key={s.i} className="flex items-center gap-3 group">
+                    <Toggle on={on} onChange={() => setActiveStages((prev) => on ? prev.filter((x) => x !== s.i) : [...prev, s.i])} />
+                    <span className="text-sm text-slate-700 flex-1">{s.label}</span>
+                    <span title={s.tip} className="text-xs text-slate-400 cursor-help border border-slate-300 rounded-full w-4 h-4 flex items-center justify-center">?</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* right: custom rules */}
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <label className="text-sm font-medium text-slate-700">Rule tùy chỉnh</label>
+            <textarea
+              value={customRules}
+              onChange={(e) => setCustomRules(e.target.value)}
+              style={{ minHeight: 200 }}
+              className="mt-2 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm resize-y"
+              placeholder={`Nhập rule bổ sung, mỗi rule một dòng.\nVí dụ:\n- Chuẩn hóa tên: "Khải Nguyễn" → "Khải"\n- Giữ nguyên từ chuyên ngành pháp lý\n- Gộp câu hỏi của interviewer thành 1 đoạn`}
+            />
+            <p className="text-xs text-slate-400 mt-2">Custom rules được áp dụng với độ ưu tiên cao nhất, kết hợp với các stages đang bật.</p>
+          </div>
+        </div>
+
+        {activeStages.length === 0 && !customRules.trim() && (
+          <p className="text-xs text-amber-600 mt-2">⚠️ Vui lòng bật ít nhất một stage hoặc nhập custom rule.</p>
+        )}
+
+        <button
+          onClick={run}
+          disabled={!canRun}
+          className={`mt-4 w-full py-3 rounded-xl font-medium text-white transition ${canRun ? "bg-indigo-600 hover:bg-indigo-700" : "bg-slate-300 cursor-not-allowed"}`}
+        >
+          {status === "processing" ? `Đang xử lý${progress.total > 1 ? ` phần ${progress.current}/${progress.total}` : ""}...` : "Làm sạch transcript"}
+        </button>
+      </section>
+
+      {/* ZONE C */}
+      <section>
+        <div className="flex items-center justify-between mb-2">
+          <h2 className="text-sm font-semibold text-slate-600">C · Transcript đã làm sạch {statusBadge}</h2>
+          {output && (
+            <div className="space-x-2">
+              <button onClick={copyOutput} className="text-xs px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50">{copied ? "✓ Đã copy" : "Copy"}</button>
+              <button onClick={() => downloadMarkdown(output)} className="text-xs px-3 py-1.5 rounded-lg bg-slate-800 text-white hover:bg-slate-700">Tải .md</button>
+            </div>
+          )}
+        </div>
+        <div className="bg-white rounded-xl border border-slate-200 p-4 min-h-[160px]">
+          {errorMsg && <div className="text-sm text-red-600 mb-3">{errorMsg}</div>}
+          {output ? renderOutput(output) : <p className="text-slate-400 text-sm">Transcript sạch sẽ hiển thị ở đây...</p>}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>

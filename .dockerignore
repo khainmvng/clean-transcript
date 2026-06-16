@@ -1,0 +1,11 @@
+.git
+.gitignore
+.gitattributes
+.env
+.env.*
+.greennode.json
+.agentbase/
+*.md
+__pycache__/
+*.pyc
+.DS_Store
